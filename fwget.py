@@ -19,13 +19,12 @@
 #  Boston, MA 02110-1301, USA.
 
 import json
-import subprocess
 import os
 import os.path
 from pprint import pprint
 import sys
 import re
-
+import urllib3
 try:
     import requests
 except ImportError:
@@ -40,6 +39,11 @@ Please install it with the appropriate command as root:
                 others:    pip     install requests
                                          """
     )
+# Flag to enable or disable debug mode
+DEBUG = False
+
+# Disable SSL warnings for self-signed certificates
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 gen_for_old_fwpkg = [
     r"/fwpp/",
@@ -60,11 +64,11 @@ class Configuration:
         self.token = ""
         self.sdr_url = ""
         self.default_sdr_url = "https://downloads.linux.hpe.com/SDR/repo/fwpp-gen11/current"
-        
+
     def parse_config(self):
         if os.path.isfile(self.config_file):
             try:
-                #print(self.config_file)
+                print(f"Fetching firmware information with config: {self.config_file}\n")
                 with open(self.config_file, "r") as json_config_file:
                     json_config = json.load(json_config_file)
                     self.username = json_config["ilo_username"]
@@ -74,7 +78,7 @@ class Configuration:
                     self.token = json_config["token"]
             except:
                 print("Unable to parse " + self.config_file)
-                print("Please check if the file {} exists and content is correct!".format( self.config_file))
+                print("Please check if the file {} exists and content is correct!".format(self.config_file))
                 quit(1)
         else:
             with open(self.config_file, "w+") as config_file_handle:
@@ -102,7 +106,7 @@ class Configuration:
                     """
                 )
             quit(0)
-                
+
 
 class FWGet(Configuration):
     def __init__(self, args):
@@ -276,7 +280,7 @@ class FWGet(Configuration):
                     Unable to download firmware (401 not authorized)
                     A valid warranty or support contract is required to access HPE firmware."
                     Please visit http://downloads.linux.hpe.com/SDR/project/fwpp/ to "
-                    generate an access token then add it to ~/.fwget.conf. 
+                    generate an access token then add it to ~/.fwget.conf.
                 """)
                 quit(1)
             else:
@@ -339,10 +343,10 @@ class FWGet(Configuration):
                 download firmware based on search result e.g., download U30_2.10_05_21_2019.fwpkg
                 list all firmwares on HPE SDR e.g., list
                 locate correspodant URL of the given firmware package e.g., locate U30_2.10_05_21_2019.fwpkg
-                
+
             keyword
                 keyword for fwget operations
-        
+
         options:
             -h, --help      show this help message and exit
         """
@@ -363,11 +367,6 @@ class FWGet(Configuration):
                     self.fwget_operation
                 )
             )
-###########
-
-# output = subprocess.check_output(["ilorest --nologo rawget /redfish/v1/UpdateService/FirmwareInventory/ --expand  -u accname  -p pass"], shell=True)
-# cmd="curl -s --insecure  -u acc:pass -X GET https://192.168.100.107/redfish/v1/UpdateService/FirmwareInventory/ | jq . | tee system_info.json"
-# output = subprocess.check_output(cmd)
 
 class FWList(Configuration):
     def __init__(self,args):
@@ -385,29 +384,64 @@ class FWList(Configuration):
             {spaced_display,json_display}
                 output data in spaced or json format
 
-        fwlist to discover and export the local server firmware information. 
-        The firmware information contains target ID, and that can be used as key for fwget for firmware search and download. 
+        fwlist to discover and export the local server firmware information.
+        The firmware information contains target ID, and that can be used as key for fwget for firmware search and download.
 
         options:
             -h, --help      show this help message and exit
         """
         print(msg)
 
-    def gen_odataid_parse_cmd(self, odataid: list) -> None:
-        target_url = "{}".format(odataid)
-        cmd = "sudo ilorest rawget --nologo {} --url {} -u {} -p {}".format(
-            target_url, self.ilo_address, self.username, self.password
-        )
-        return cmd
+    def redfish_login(self, session):
 
-    def gen_firmware_parse_cmd(self):
-        target_url = self.firmware_inventory_url
-        cmd = "sudo ilorest rawget --nologo {} --url {} -u {} -p {}".format(
-            target_url, self.ilo_address, self.username, self.password
-        )
-        return cmd
+        login_url = f"https://{self.ilo_address}/redfish/v1/SessionService/Sessions"
+        payload = {"UserName": self.username, "Password": self.password}
 
-    def odata_parse(self, odata_id_list: list) -> None:
+        # Disable all proxies (equivalent to --noproxy "*")
+        session.trust_env = False
+
+        response = session.post(login_url, json=payload)
+
+        if response.status_code != 201:
+            print("Login failed:", response.status_code, file=sys.stderr)
+            print(response.text, file=sys.stderr)
+            return None, None
+
+        token = response.headers.get("X-Auth-Token")
+        session_url = response.headers.get("Location")
+        session.headers.update({"X-Auth-Token": token})
+        return token, session_url
+
+    def redfish_get(self, session, path):
+        ilo_url = self.ilo_address
+        result = {}
+
+        full_url = "https://" + ilo_url + path
+        response = session.get(full_url)
+        if response.status_code == 200:
+            if DEBUG:
+                print("Success:")
+                print(response.json())
+            result = response.json()
+        else:
+            print(f"Failed to get {path}: {response.status_code}", file=sys.stderr)
+            result = None
+        return result
+
+    def redfish_logout(self, session, session_url):
+        if not session_url:
+            return
+        try:
+            response = session.delete(session_url, headers={"X-Auth-Token": session.headers["X-Auth-Token"]})
+            if response.status_code not in (200, 204):
+                print(f"Logout failed: {response.status_code}", file=sys.stderr)
+
+            if DEBUG:
+                print("\n------------- Redfish Logout succesfully -----------------\n")
+        except Exception as e:
+            print("Logout error:", e, file=sys.stderr)
+
+    def odata_parse(self, odata_id_list: list, session) -> None:
         """
         parse odata based on odataid url
 
@@ -423,23 +457,10 @@ class FWList(Configuration):
           'Version': 'UE5100RL',
           'targets': ['532340a5-6e61-6944-736b-20534a87fef4']}]
         """
-
-        cmd_list = [self.gen_odataid_parse_cmd(odataid) for odataid in odata_id_list]
-        subprocess.run(
-            cmd_list[0],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=True,
-            timeout=60,
-        )
-        results = [
-            subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True
-            )
-            for cmd in cmd_list
-        ]
-        fw_info_list = [json.loads(ret.stdout) for ret in results]
         odata_list = []
+
+        fw_info_list = [self.redfish_get(session, odataid) for odataid in odata_id_list]
+
         for fw_info in fw_info_list:
             try:
                 odata = {}
@@ -458,25 +479,21 @@ class FWList(Configuration):
                 exit(1)
         return odata_list
 
-    def firmware_parse(self):
+    def firmware_parse(self, session):
         """
         parse firmware via iLO restful API and output in a odataid list
         """
-        cmd = self.gen_firmware_parse_cmd()
-        #print(cmd)
-        # ret = subprocess.run(shlex.split(cmd), stdout = subprocess.PIPE, stderr = subprocess.PIPE, shell=True)
-        ret = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True, timeout=60
-        )
+        ret = json.dumps(self.redfish_get(session, self.firmware_inventory_url))
+
         try:
-            fw_list = json.loads(ret.stdout)
+            fw_list = json.loads(ret)
         except:
             print("firmware parse error {}", sys.stderr)
             print("Please check if iLO credential is correct and network connection is good")
             exit(1)
 
         odata_id_list = [odataid["@odata.id"] for odataid in fw_list["Members"]]
-        odata_list = self.odata_parse(odata_id_list)
+        odata_list = self.odata_parse(odata_id_list, session)
         return odata_list
 
     def odataid_export(self, odata_list: list, fwlist_odataid_output_format="spaced_display") -> None:
@@ -497,20 +514,20 @@ class FWList(Configuration):
 
             print(output_context)
             with open(self.odataid_file, "w") as f:
-                print("export result to ", self.odataid_file)
+                print("\nexport result to ", self.odataid_file)
                 f.write(output_context)
 
         def odataid_export_in_json(odata_list: list) -> None:
-            pprint(odata_list) 
+            pprint(odata_list)
             with open(self.odataid_file, "w") as f:
-                print("export result to ", self.odataid_file)
+                print("\nexport result to ", self.odataid_file)
                 json.dump(odata_list, f, indent=4, sort_keys=True)
 
         odataid_display_dict={
                 "spaced_display":odataid_export_in_space,
                 "json_display":odataid_export_in_json }
 
-        try: 
+        try:
             odataid_display_dict[fwlist_odataid_output_format](odata_list)
         except:
             print("Output error in odataid_export!")
@@ -537,8 +554,21 @@ def do_fwlist(arglist):
         exit(0)
 
     elif argcount >= 1 and sys.argv[0].endswith("fwlist"):
-        odata_list = fwlist.firmware_parse()
+        # Create a HTTP session for Redfish API communication
+        session = requests.Session()
+        session.verify = False  # Not for production use
+        token, session_url = fwlist.redfish_login(session)
+        if not token:
+            print("\n------------- Redfish Login fail -----------------\n")
+            return
+        if DEBUG:
+            print("\n------------- Redfish Login succesfully -----------------\n")
+
+        odata_list = fwlist.firmware_parse(session)
         fwlist.odataid_export(odata_list,fwlist.fwlist_odataid_output_format)
+
+        # Log out from Redfish session and invalidate the authentication token
+        fwlist.redfish_logout(session, session_url)
     else:
         print("Unrecongnized command, please use fwlist -h for more info\n")
         exit(0)
